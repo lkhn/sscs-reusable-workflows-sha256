@@ -1,0 +1,38 @@
+minimum_prek_version = "0.6.0"
+
+[update]
+cooldown_days = 7
+freeze = true
+exclude_tags = ["*-{alpha,beta,rc}*"]
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "trailing-whitespace" },
+  { id = "end-of-file-fixer" },
+  { id = "check-case-conflict" },
+  { id = "check-signed-commit" },
+]
+
+[[repos]]
+repo = "https://github.com/mongodb/kingfisher"
+rev = "61a2ab66a0b99521f4eb3073af7638e44a055978" # frozen: v1.104.0
+hooks = [{ id = "kingfisher-auto" }]
+
+[[repos]]
+repo = "https://github.com/zizmorcore/zizmor-pre-commit"
+# rev = "e3eebf65325ccc992422292cb7a4baee967cf815" # frozen: v1.26.1
+rev = "9257c6050c0261b8c57e712f632dc4a8010109a9" # frozen: v1.25.2
+hooks = [{ id = "zizmor" }]
+
+[[repos]]
+repo = "https://github.com/rhysd/actionlint"
+rev = "914e7df21a07ef503a81201c76d2b11c789d3fca" # frozen: v1.7.12
+hooks = [
+  {
+    id = "actionlint",
+    additional_dependencies = [
+      "github.com/wasilibs/go-shellcheck/cmd/shellcheck@767a7e958b724863f7d32f86b9faed855be69f51", # v0.12.0
+    ],
+  },
+]

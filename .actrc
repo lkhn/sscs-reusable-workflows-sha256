@@ -1,0 +1,3 @@
+--platform ubuntu-slim=docker.io/node:26-trixie
+--platform ubuntu-26.04=docker.io/node:26-trixie
+--artifact-server-path .artifact
