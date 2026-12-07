@@ -1,0 +1,484 @@
+# This workflow is managed by gh actions-lock.
+
+name: Release container images with key-based signing
+
+permissions: {}
+
+on:
+  workflow_call:
+    inputs:
+      container_registry:
+        type: string
+        description: "Domain name of container registry"
+        required: true
+      container_repository:
+        type: string
+        description: "Repository on container registry"
+        required: true
+      container_image:
+        type: string
+        description: "Name of container image"
+        required: true
+    secrets:
+      sigstore_private_key:
+        description: "Sigstore private key"
+        required: true
+      sigstore_private_key_password:
+        description: "Password of Sigstore private key"
+        required: true
+
+env:
+  CONTAINER_REGISTRY: ${{ inputs.container_registry }}
+  CONTAINER_REPOSITORY: ${{ inputs.container_repository }}
+  CONTAINER_IMAGE: ${{ inputs.container_image }}
+  COSIGN_VERSION: v3.1.6
+  SYFT_CYCLONEDX_FORMAT: cyclonedx-json@1.7
+  SYFT_SPDX_FORMAT: spdx-json@3.0
+
+jobs:
+  build:
+    name: Build
+    permissions:
+      packages: write # Permits to push container images to GHCR.
+    runs-on: ubuntu-26.04
+    outputs:
+      image_manifest_digest: ${{ steps.image_manifest_remote.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build artifact
+        id: blob
+        run: |
+          gcc -o artifact_c artifact.c
+          env printf '%s=%s\n' 'artifact' 'artifact_c' >> "$GITHUB_OUTPUT"
+
+      - name: Build container image
+        id: image
+        env:
+          ARTIFACT: ${{ steps.blob.outputs.artifact }}
+        run: |
+          bash artifact_c_buildah.sh "$ARTIFACT" "$CONTAINER_REPOSITORY"
+          image_id=$(<image_id.txt)
+          env printf '%s=%s\n' 'id' "$image_id" >> "$GITHUB_OUTPUT"
+
+      - name: Create a image manifest
+        id: image_manifest_local
+        run: |
+          image_manifest_local_imageid=$(buildah manifest create \
+              --annotation \
+              "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              "${CONTAINER_REPOSITORY}:${CONTAINER_IMAGE}")
+          env printf '%s=%s\n' 'id' "$image_manifest_local_imageid" >> "$GITHUB_OUTPUT"
+
+      - name: Add image into image manifest
+        env:
+          IMAGE_MANIFEST_ID: ${{ steps.image_manifest_local.outputs.id }}
+          IMAGE_ID: ${{ steps.image.outputs.id }}
+        run: |
+          buildah manifest add "$IMAGE_MANIFEST_ID" "$IMAGE_ID"
+          buildah images # DEBUG: List images and image manifests
+          buildah manifest inspect "$IMAGE_MANIFEST_ID" # DEBUG: Inspect image manifest
+
+      # GitHub-hosted runners already have a ${HOME}/.docker/config.json with a credential which has unlimited pull rate and limit on Docker Hub.
+      # Append the new credential to the same file and tell buildah and its friends (podman, skopeo etc.) to use it.
+      - name: Login to container registry
+        env:
+          CONTAINER_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTAINER_REGISTRY_USER: ${{ github.actor }}
+        run: |
+          env printf '%s' "$CONTAINER_REGISTRY_TOKEN" | docker login "$CONTAINER_REGISTRY" -u "$CONTAINER_REGISTRY_USER" --password-stdin
+          env printf '%s=%s\n' 'REGISTRY_AUTH_FILE' "${HOME}/.docker/config.json" >> "$GITHUB_ENV"
+
+      - name: Push image manifest to container registry
+        id: image_manifest_remote
+        env:
+          IMAGE_MANIFEST_ID: ${{ steps.image_manifest_local.outputs.id }}
+        run: |
+          buildah manifest push \
+              --digestfile image_manifest_remote_digest.txt \
+              "$IMAGE_MANIFEST_ID" \
+              "docker://${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}:${GITHUB_REF_NAME##*/}"
+          image_manifest_remote_digest=$(<image_manifest_remote_digest.txt)
+          env printf '%s=%s\n' 'digest' "$image_manifest_remote_digest" >> "$GITHUB_OUTPUT"
+
+      # - name: Push image manifest into latest tag too
+      #   env:
+      #     IMAGE_MANIFEST_ID: ${{ steps.image_manifest_local.outputs.id }}
+      #   run: |
+      #     buildah manifest push \
+      #         "$IMAGE_MANIFEST_ID" \
+      #         "docker://${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}:latest"
+
+      - name: Logout from container registry
+        if: ${{ always() }}
+        run: docker logout "$CONTAINER_REGISTRY" || true
+
+  sbom:
+    name: Generate SBOM
+    needs:
+      - build
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          upload-artifact: false
+          upload-release-assets: false
+          image: ${{ env.CONTAINER_REGISTRY }}/${{ env.CONTAINER_REPOSITORY }}/${{ env.CONTAINER_IMAGE }}@${{ needs.build.outputs.image_manifest_digest }}
+          format: ${{ env.SYFT_CYCLONEDX_FORMAT }}
+          output-file: ${{ env.CONTAINER_IMAGE }}.cdx.json
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          upload-artifact: false
+          upload-release-assets: false
+          image: ${{ env.CONTAINER_REGISTRY }}/${{ env.CONTAINER_REPOSITORY }}/${{ env.CONTAINER_IMAGE }}@${{ needs.build.outputs.image_manifest_digest }}
+          format: ${{ env.SYFT_SPDX_FORMAT }}
+          output-file: ${{ env.CONTAINER_IMAGE }}.spdx3.json
+
+      - name: Upload SBOMs to workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sboms
+          if-no-files-found: error
+          path: |
+            ${{ env.CONTAINER_IMAGE }}.cdx.json
+            ${{ env.CONTAINER_IMAGE }}.spdx3.json
+
+  sign:
+    name: Sign Artifacts
+    permissions:
+      packages: write # Permits to push container images to GHCR.
+    needs:
+      - build
+      - sbom
+    runs-on: ubuntu-26.04
+    # Required by attest_slsa job.
+    # outputs:
+    # slsa_provenance_subjects_sha256sum_base64: ${{ steps.slsa_provenance_subjects.outputs.sha256sum_base64 }}
+    env:
+      CONTAINER_IMAGE_DIGEST: ${{ needs.build.outputs.image_manifest_digest }}
+    steps:
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Login to container registry
+        env:
+          CONTAINER_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTAINER_REGISTRY_USER: ${{ github.actor }}
+        run: |
+          env printf '%s' "$CONTAINER_REGISTRY_TOKEN" | docker login "$CONTAINER_REGISTRY" -u "$CONTAINER_REGISTRY_USER" --password-stdin
+          env printf '%s=%s\n' 'REGISTRY_AUTH_FILE' "${HOME}/.docker/config.json" >> "$GITHUB_ENV"
+
+      - name: Sign image manifest on container registry
+        env:
+          SIGSTORE_PRIVATE_KEY: ${{ secrets.sigstore_private_key }}
+          COSIGN_PASSWORD: ${{ secrets.sigstore_private_key_password }}
+        run: |
+          cosign sign \
+              --key env://SIGSTORE_PRIVATE_KEY \
+              --recursive \
+              --yes \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Logout from container registry
+        if: ${{ always() }}
+        run: docker logout "$CONTAINER_REGISTRY" || true
+
+      - name: Download SBOMs from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms
+
+      # Provides base64-subjects input for attest_slsa.
+      # - name: Generate checksums for SLSA Build Provenance subjects
+      #   id: slsa_provenance_subjects
+      #   run: |
+      #     env printf '%s  %s/%s/%s\n' "${CONTAINER_IMAGE_DIGEST#sha256:}" "$CONTAINER_REGISTRY" "$CONTAINER_REPOSITORY" "$CONTAINER_IMAGE" > slsa_provenance_subjects.sha256sum
+      #     sha256sum "${CONTAINER_IMAGE}.cdx.json" >> slsa_provenance_subjects.sha256sum
+      #     sha256sum "${CONTAINER_IMAGE}.spdx3.json" >> slsa_provenance_subjects.sha256sum
+      #     slsa_provenance_subjects_sha256sum_base64=$(base64 -w0 slsa_provenance_subjects.sha256sum)
+      #     env printf '%s=%s\n' 'sha256sum_base64' "$slsa_provenance_subjects_sha256sum_base64" >> "$GITHUB_OUTPUT"
+
+  attest_github:
+    name: Attest on Artifact attestations
+    permissions:
+      id-token: write # Permits to use OpenID Connect (OIDC) token to sign artifact attestation.
+      attestations: write # Permits to generate an artifact attestation.
+      artifact-metadata: write # Permits to create the artifact storage record.
+      packages: write # Permits to push container images to GHCR.
+    needs:
+      - build
+      - sbom
+      - sign
+    runs-on: ubuntu-26.04
+    outputs:
+      artifact_attestation_slsa_url: ${{ steps.artifact_attestation_slsa.outputs.attestation-url }}
+    env:
+      CONTAINER_IMAGE_DIGEST: ${{ needs.build.outputs.image_manifest_digest }}
+    steps:
+      - name: Login to container registry
+        env:
+          CONTAINER_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTAINER_REGISTRY_USER: ${{ github.actor }}
+        run: |
+          env printf '%s' "$CONTAINER_REGISTRY_TOKEN" | docker login "$CONTAINER_REGISTRY" -u "$CONTAINER_REGISTRY_USER" --password-stdin
+          env printf '%s=%s\n' 'REGISTRY_AUTH_FILE' "${HOME}/.docker/config.json" >> "$GITHUB_ENV"
+
+      # As of v4.2.2, actions/attest does not support multiple subject for SLSA build provenance of container images.
+      # Output: Error: push-to-registry requires exactly one subject but 3 subjects were resolved
+      # Source: https://github.com/actions/attest/blob/v4.2.2/src/artifacts.ts#L201-L205
+
+      # - name: Attest SLSA Build Provenance for container image and SBOMs
+      #   uses: actions/attest@<git_commit_hash> # vx.x.x
+      #   with:
+      #     subject-name: ${{ env.CONTAINER_REGISTRY }}/${{ env.CONTAINER_REPOSITORY }}/${{ env.CONTAINER_IMAGE }}
+      #     subject-checksums: slsa_provenance_subjects.sha256sum
+      #     push-to-registry: true
+
+      - name: Attest SLSA Build Provenance for container image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: artifact_attestation_slsa
+        with:
+          subject-name: ${{ env.CONTAINER_REGISTRY }}/${{ env.CONTAINER_REPOSITORY }}/${{ env.CONTAINER_IMAGE }}
+          subject-digest: ${{ needs.build.outputs.image_manifest_digest }}
+          push-to-registry: false # Cosign will do key based attestation on container registry.
+
+      - name: Extract SLSA Build Provenance from Sigstore bundle
+        env:
+          SLSA_SIGSTORE_BUNDLE: ${{ steps.artifact_attestation_slsa.outputs.bundle-path }}
+        run: |
+          jq -r '.dsseEnvelope.payload | @base64d | fromjson | .predicate | tojson' "$SLSA_SIGSTORE_BUNDLE" > slsa_build_provenance.intoto.json
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Attest SLSA Build Provenance
+        env:
+          SIGSTORE_PRIVATE_KEY: ${{ secrets.sigstore_private_key }}
+          COSIGN_PASSWORD: ${{ secrets.sigstore_private_key_password }}
+        run: |
+          cosign attest \
+              --key env://SIGSTORE_PRIVATE_KEY \
+              --predicate=slsa_build_provenance.intoto.json \
+              --type=https://slsa.dev/provenance/v1 \
+              --yes \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Download SBOMs from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms
+
+      - name: Attest CycloneDX SBOM for container image
+        env:
+          SIGSTORE_PRIVATE_KEY: ${{ secrets.sigstore_private_key }}
+          COSIGN_PASSWORD: ${{ secrets.sigstore_private_key_password }}
+        run: |
+          cosign attest \
+              --key env://SIGSTORE_PRIVATE_KEY \
+              --predicate "${CONTAINER_IMAGE}.cdx.json" \
+              --type=https://cyclonedx.org/bom \
+              --yes \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Attest SPDX SBOM for container image
+        env:
+          SIGSTORE_PRIVATE_KEY: ${{ secrets.sigstore_private_key }}
+          COSIGN_PASSWORD: ${{ secrets.sigstore_private_key_password }}
+        run: |
+          cosign attest \
+              --key env://SIGSTORE_PRIVATE_KEY \
+              --predicate "${CONTAINER_IMAGE}.spdx3.json" \
+              --type=https://spdx.dev/Document/v3 \
+              --yes \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Logout from container registry
+        if: ${{ always() }}
+        run: docker logout "$CONTAINER_REGISTRY" || true
+
+  # SLSA's implementation. Disabled in favour of GitHub's Artifact attestation.
+  # NOTE: It does not support pushing generated SLSA Build Provenance into container registry.
+  # attest_slsa:
+  #   name: Attest SLSA Build Provenance for container images and SBOMs
+  #   permissions:
+  #     id-token: write # Permits to use OpenID Connect (OIDC) token to sign artifact attestation.
+  #     actions: read # Permits reusable workflow to use actions.
+  #     contents: read # Permits reusable workflow to read git repository of caller workflow.
+  #     packages: write # Permits to push container images to GHCR.
+  #   needs:
+  #     - build
+  #     - sbom
+  #     - sign
+  #   uses: slsa-framework/actions/.github/workflows/attest_actions.yml@319b4deaa17afa912337a6f797b78fbe611eaf0a # v0.2.3
+  #   with:
+  #     watch-jobs: sign
+  #     base64-subjects: ${{ needs.sign.outputs.slsa_provenance_subjects_sha256sum_base64 }}
+  #     collect-artifacts: false
+  #     expand-artifacts: false
+  #     build-from-source: false
+  #     version: vx.y.z
+  #     verify: true
+
+  verify:
+    name: Verify
+    needs:
+      - build
+      - sbom
+      - sign
+      - attest_github
+      # - attest_slsa
+    runs-on: ubuntu-26.04
+    env:
+      CONTAINER_IMAGE_DIGEST: ${{ needs.build.outputs.image_manifest_digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Show supply chain artifacts of image
+        run: |
+          cosign tree "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Verify container image with public key
+        run: |
+          cosign verify \
+              --key sigstore.pub \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Offline verify container image with public key
+        run: |
+          cosign verify \
+              --key sigstore.pub \
+              --insecure-ignore-tlog \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Verify SLSA Build Provenance attestation of container image
+        run: |
+          cosign verify-attestation \
+              --key sigstore.pub \
+              --type=https://slsa.dev/provenance/v1 \
+              --output-file slsa_build_provenance.dsse.json \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Verify CycloneDX SBOM attestation of container image
+        run: |
+          cosign verify-attestation \
+              --key sigstore.pub \
+              --type=https://cyclonedx.org/bom \
+              --output-file sbom_cdx.dsse.json \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Verify SPDX SBOM attestation of container image
+        run: |
+          cosign verify-attestation \
+              --key sigstore.pub \
+              --type=https://spdx.dev/Document/v3 \
+              --output-file sbom_spdx.dsse.json \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Verify SLSA Build Provenance with a policy that passes
+        run: |
+          cosign verify-attestation \
+              --key sigstore.pub \
+              --type=https://slsa.dev/provenance/v1 \
+              --policy attestation/slsa/verification/cue/container_key_pass.cue \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+      - name: Verify SLSA Build Provenance with a policy that fails
+        run: |
+          cosign verify-attestation \
+              --key sigstore.pub \
+              --type=https://slsa.dev/provenance/v1 \
+              --policy attestation/slsa/verification/cue/container_key_fail.cue \
+              "${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}" \
+              || true
+
+      - name: Extract and decode SLSA Build Provenance from DSSE Envelope
+        run: |
+          jq -r '.payload | @base64d' slsa_build_provenance.dsse.json > slsa_build_provenance.intoto.json
+          jq . slsa_build_provenance.intoto.json
+
+      - name: Extract CycloneDX SBOM from DSSE Envelope
+        run: |
+          jq -r '.payload | @base64d | fromjson | .predicate | tojson' sbom_cdx.dsse.json > "${CONTAINER_IMAGE}_extracted.cdx.json"
+          jq . "${CONTAINER_IMAGE}_extracted.cdx.json"
+
+      - name: Extract SPDX SBOM from DSSE Envelope
+        run: |
+          jq -r '.payload | @base64d | fromjson | .predicate | tojson' sbom_spdx.dsse.json > "${CONTAINER_IMAGE}_extracted.spdx3.json"
+          jq . "${CONTAINER_IMAGE}_extracted.spdx3.json"
+
+      - name: Verify SLSA Build Provenance on Artifacts Attestation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_FORCE_TTY: true
+          REUSABLE_GITHUB_REPOSITORY: ${{ job.workflow_repository }}
+        run: |
+          gh attestation verify \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-repo "$REUSABLE_GITHUB_REPOSITORY" \
+              --format json \
+              "oci://${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}"
+
+  release:
+    name: Release
+    permissions:
+      contents: write # Permits to create a release.
+    needs:
+      - build
+      - sbom
+      - sign
+      - attest_github
+      # - attest_slsa
+      - verify
+    runs-on: ubuntu-26.04
+    env:
+      CONTAINER_IMAGE_DIGEST: ${{ needs.build.outputs.image_manifest_digest }}
+      ARTIFACT_ATTESTATION_SLSA_URL: ${{ needs.attest_github.outputs.artifact_attestation_slsa_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write release notes with transparency logs
+        run: |
+          cat > release_notes.md <<EOF
+          - **Workflow Run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - **SLSA Build Provenance on Artifact attestations:** $ARTIFACT_ATTESTATION_SLSA_URL
+          - **Container Image Digest:**
+          \`\`\`
+          ${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${CONTAINER_IMAGE_DIGEST}
+          \`\`\`
+          - **Container Image Tag:**
+          \`\`\`
+          ${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}/${CONTAINER_IMAGE}@${GITHUB_REF_NAME##*/}
+          \`\`\`
+          EOF
+
+      - name: Release container images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create \
+              "$GITHUB_REF_NAME" \
+              --verify-tag \
+              --generate-notes \
+              --notes-file release_notes.md \
+              --title "Container images signed with key ${GITHUB_REF_NAME#*/}" \

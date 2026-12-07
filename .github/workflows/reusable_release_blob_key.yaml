@@ -1,0 +1,416 @@
+# This workflow is managed by gh actions-lock.
+
+name: Release blobs with key-based signing
+
+permissions: {}
+
+on:
+  workflow_call:
+    secrets:
+      sigstore_private_key:
+        description: "Sigstore private key"
+        required: true
+      sigstore_private_key_password:
+        description: "Password of Sigstore private key"
+        required: true
+
+env:
+  COSIGN_VERSION: v3.1.6
+  SYFT_CYCLONEDX_FORMAT: cyclonedx-json@1.7
+  SYFT_SPDX_FORMAT: spdx-json@3.0
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-26.04
+    outputs:
+      artifact: ${{ steps.blob.outputs.artifact }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build artifact
+        id: blob
+        run: |
+          gcc -o artifact_c artifact.c
+          env printf '%s=%s\n' 'artifact' 'artifact_c' >> "$GITHUB_OUTPUT"
+
+      - name: Generate checksum
+        env:
+          ARTIFACT: ${{ steps.blob.outputs.artifact }}
+        run: sha256sum "$ARTIFACT" > "${ARTIFACT}.sha256sum"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build_artifacts
+          if-no-files-found: error
+          path: |
+            ${{ steps.blob.outputs.artifact }}
+            ${{ steps.blob.outputs.artifact }}.sha256sum
+
+  sbom:
+    name: Generate SBOM
+    needs:
+      - build
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Download build artifacts from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build_artifacts
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          upload-artifact: false
+          upload-release-assets: false
+          file: ${{ needs.build.outputs.artifact }}
+          format: ${{ env.SYFT_CYCLONEDX_FORMAT }}
+          output-file: ${{ needs.build.outputs.artifact }}.cdx.json
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          upload-artifact: false
+          upload-release-assets: false
+          file: ${{ needs.build.outputs.artifact }}
+          format: ${{ env.SYFT_SPDX_FORMAT }}
+          output-file: ${{ needs.build.outputs.artifact }}.spdx3.json
+
+      - name: Upload SBOMs to workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sboms
+          if-no-files-found: error
+          path: |
+            ${{ needs.build.outputs.artifact }}.cdx.json
+            ${{ needs.build.outputs.artifact }}.spdx3.json
+
+  sign:
+    name: Sign Artifacts
+    needs:
+      - build
+      - sbom
+    runs-on: ubuntu-26.04
+    # Required by attest_slsa job.
+    # outputs:
+    # slsa_provenance_subjects_sha256sum_base64: ${{ steps.slsa_provenance_subjects.outputs.sha256sum_base64 }}
+    steps:
+      - name: Download build artifacts from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build_artifacts
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Sign artifact
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+          SIGSTORE_PRIVATE_KEY: ${{ secrets.sigstore_private_key }}
+          COSIGN_PASSWORD: ${{ secrets.sigstore_private_key_password }}
+        run: |
+          cosign sign-blob \
+              --key env://SIGSTORE_PRIVATE_KEY \
+              --bundle "${ARTIFACT}.sigstore.json" \
+              --yes \
+              "$ARTIFACT"
+
+      # Offline signing.
+      # - name: Create configuration for offline signing
+      #   run: cosign signing-config create --out offline-signing-config.json
+
+      # - name: Offline sign artifact
+      #   env:
+      #     ARTIFACT: ${{ needs.build.outputs.artifact }}
+      #     SIGSTORE_PRIVATE_KEY: ${{ secrets.sigstore_private_key }}
+      #     COSIGN_PASSWORD: ${{ secrets.sigstore_private_key_password }}
+      #   run: |
+      #     cosign sign-blob \
+      #         --key env://SIGSTORE_PRIVATE_KEY \
+      #         --bundle "${ARTIFACT}.sigstore.json" \
+      #         --signing-config offline-signing-config.json \
+      #         --yes \
+      #         "$ARTIFACT"
+
+      - name: Download SBOMs from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms
+
+      - name: Sign CycloneDX SBOM
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+          SIGSTORE_PRIVATE_KEY: ${{ secrets.sigstore_private_key }}
+          COSIGN_PASSWORD: ${{ secrets.sigstore_private_key_password }}
+        run: |
+          cosign sign-blob \
+              --key env://SIGSTORE_PRIVATE_KEY \
+              --bundle "${ARTIFACT}.cdx.json.sigstore.json" \
+              --yes \
+              "${ARTIFACT}.cdx.json"
+
+      - name: Sign SPDX SBOM
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+          SIGSTORE_PRIVATE_KEY: ${{ secrets.sigstore_private_key }}
+          COSIGN_PASSWORD: ${{ secrets.sigstore_private_key_password }}
+        run: |
+          cosign sign-blob \
+              --key env://SIGSTORE_PRIVATE_KEY \
+              --bundle "${ARTIFACT}.spdx3.json.sigstore.json" \
+              --yes \
+              "${ARTIFACT}.spdx3.json"
+
+      - name: Upload signed build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build_artifacts
+          if-no-files-found: error
+          overwrite: true
+          path: |
+            ${{ needs.build.outputs.artifact }}
+            ${{ needs.build.outputs.artifact }}.sha256sum
+            ${{ needs.build.outputs.artifact }}.sigstore.json
+            ${{ needs.build.outputs.artifact }}.cdx.json
+            ${{ needs.build.outputs.artifact }}.cdx.json.sigstore.json
+            ${{ needs.build.outputs.artifact }}.spdx3.json
+            ${{ needs.build.outputs.artifact }}.spdx3.json.sigstore.json
+
+      # Provides base64-subjects input for attest_slsa.
+      # - name: Generate checksums for SLSA Build Provenance subjects
+      #   id: slsa_provenance_subjects
+      #   run: |
+      #     cp -v "${ARTIFACT}.sha256sum" slsa_provenance_subjects.sha256sum
+      #     sha256sum "${CONTAINER_IMAGE}.cdx.json" >> slsa_provenance_subjects.sha256sum
+      #     sha256sum "${CONTAINER_IMAGE}.spdx3.json" >> slsa_provenance_subjects.sha256sum
+      #     slsa_provenance_subjects_sha256sum_base64=$(base64 -w0 slsa_provenance_subjects.sha256sum)
+      #     env printf '%s=%s\n' 'sha256sum_base64' "$slsa_provenance_subjects_sha256sum_base64" >> "$GITHUB_OUTPUT"
+
+  attest_github:
+    name: Attest on Artifact attestations
+    permissions:
+      id-token: write # Permits to use OpenID Connect (OIDC) token to sign artifact attestation.
+      attestations: write # Permits to generate an artifact attestation.
+      artifact-metadata: write # Permits to create the artifact storage record.
+    needs:
+      - build
+      - sbom
+      - sign
+    runs-on: ubuntu-26.04
+    outputs:
+      artifact_attestation_slsa_url: ${{ steps.artifact_attestation_slsa.outputs.attestation-url }}
+    steps:
+      - name: Download build artifacts from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build_artifacts
+
+      - name: Download SBOMs from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms
+
+      - name: Generate SLSA Build Provenance attestation
+        id: artifact_attestation_slsa
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ needs.build.outputs.artifact }}
+            ${{ needs.build.outputs.artifact }}.cdx.json
+            ${{ needs.build.outputs.artifact }}.spdx3.json
+
+      - name: Prepare SLSA Build Provenance attestation for upload
+        env:
+          ARTIFACT_ATTESTATION_SLSA_PATH: ${{ steps.artifact_attestation_slsa.outputs.bundle-path }}
+        run: cp -v "$ARTIFACT_ATTESTATION_SLSA_PATH" slsa_build_provenance.sigstore.json
+
+      - name: Upload SLSA Build Provenance attestation to workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          if-no-files-found: error
+          archive: false
+          path: slsa_build_provenance.sigstore.json
+
+  # SLSA's implementation. Disabled in favour of GitHub's Artifact attestation.
+  # attest_slsa:
+  #   name: Attest SLSA Build Provenance for container images and SBOMs
+  #   permissions:
+  #     id-token: write # Permits to use OpenID Connect (OIDC) token to sign artifact attestation.
+  #     actions: read # Permits reusable workflow to use actions.
+  #     contents: read # Permits reusable workflow to read git repository of caller workflow.
+  #     packages: write # Permits to push container images to GHCR.
+  #   needs:
+  #     - build
+  #     - sbom
+  #     - sign
+  #   uses: slsa-framework/actions/.github/workflows/attest_actions.yml@<version> # vx.y.z
+  #   with:
+  #     watch-jobs: sign
+  #     base64-subjects: ${{ needs.sign.outputs.slsa_provenance_subjects_sha256sum_base64 }}
+  #     collect-artifacts: false
+  #     expand-artifacts: false
+  #     build-from-source: false
+  #     version: vx.y.z
+  #     verify: true
+
+  verify:
+    name: Verify
+    needs:
+      - build
+      - sbom
+      - sign
+      - attest_github
+      # - attest_slsa
+    runs-on: ubuntu-26.04
+    env:
+      ARTIFACT: ${{ needs.build.outputs.artifact }}
+      ARTIFACT_ATTESTATION_SLSA_URL: ${{ needs.attest_github.outputs.artifact_attestation_slsa_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build_artifacts
+
+      - name: Download SBOMs from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms
+
+      - name: Download SLSA Build Provenance from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slsa_build_provenance.sigstore.json
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Verify artifact
+        run: |
+          cosign verify-blob \
+              --key sigstore.pub \
+              --bundle "${ARTIFACT}.sigstore.json" \
+              "$ARTIFACT"
+
+      - name: Offline verify an artifact
+        run: |
+          cosign verify-blob \
+              --key sigstore.pub \
+              --bundle "${ARTIFACT}.sigstore.json" \
+              --insecure-ignore-tlog \
+              "$ARTIFACT"
+
+      - name: Verify CycloneDX SBOM
+        run: |
+          cosign verify-blob \
+              --key sigstore.pub \
+              --bundle "${ARTIFACT}.cdx.json.sigstore.json" \
+              "${ARTIFACT}.cdx.json"
+
+      - name: Verify SPDX SBOM
+        run: |
+          cosign verify-blob \
+              --key sigstore.pub \
+              --bundle "${ARTIFACT}.spdx3.json.sigstore.json" \
+              "${ARTIFACT}.spdx3.json"
+
+      - name: Verify signature of SLSA Build Provenance attestation
+        env:
+          OIDC_IDENTITY: ${{ github.server_url }}/${{ job.workflow_ref }}
+        run: |
+          cosign verify-blob-attestation \
+              --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+              --certificate-identity="${OIDC_IDENTITY}" \
+              --certificate-github-workflow-repository="${GITHUB_REPOSITORY}" \
+              --certificate-github-workflow-ref="${GITHUB_REF}" \
+              --type=https://slsa.dev/provenance/v1 \
+              --bundle slsa_build_provenance.sigstore.json \
+              "$ARTIFACT"
+
+      - name: Extract SLSA Build Provenance for verification
+        run: jq -r '.dsseEnvelope.payload | @base64d' slsa_build_provenance.sigstore.json > slsa_build_provenance.intoto.json
+
+      # Cosign does not support policy for blobs yet, use CUE instead.
+      # See: https://github.com/sigstore/cosign/blob/v3.1.6/cmd/cosign/cli/verify/verify_blob_attestation.go#L71
+      - name: Install CUE
+        uses: cue-labs/setup-cue@d4f3b5b58e59f339fa908a9b9b749c256acd6a14 # v2.0.0
+
+      - name: Verify SLSA Build Provenance with a policy that passes
+        run: cue vet -c attestation/slsa/verification/cue/blob_key_pass.cue slsa_build_provenance.intoto.json
+
+      - name: Verify SLSA Build Provenance with a policy that passes
+        run: cue vet -c attestation/slsa/verification/cue/blob_key_fail.cue slsa_build_provenance.intoto.json || true
+
+  release:
+    name: Release
+    permissions:
+      contents: write # Permits to create a release.
+    needs:
+      - build
+      - sbom
+      - sign
+      - attest_github
+      - verify
+    runs-on: ubuntu-26.04
+    env:
+      ARTIFACT: ${{ needs.build.outputs.artifact }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build_artifacts
+
+      - name: Download SBOMs from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms
+
+      - name: Download SLSA Build Provenance from workflow artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slsa_build_provenance.sigstore.json
+
+      - name: Write release notes
+        env:
+          SLSA_PROVENANCE_ATTESTATION_URL: ${{ needs.attest_github.outputs.artifact_attestation_slsa_url }}
+        run: |
+          cat > release_notes.md <<EOF
+          - **Workflow Run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - **SLSA Build Provenance on Artifact attestations:** $SLSA_PROVENANCE_ATTESTATION_URL
+          EOF
+
+      - name: Release artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create \
+              "$GITHUB_REF_NAME" \
+              --verify-tag \
+              --generate-notes \
+              --notes-file release_notes.md \
+              --title "Blobs signed with key ${GITHUB_REF_NAME#*/}" \
+              "$ARTIFACT" \
+              "${ARTIFACT}.sha256sum" \
+              "${ARTIFACT}.sigstore.json" \
+              "${ARTIFACT}.cdx.json" \
+              "${ARTIFACT}.cdx.json.sigstore.json" \
+              "${ARTIFACT}.spdx3.json" \
+              "${ARTIFACT}.spdx3.json.sigstore.json" \
+              'slsa_build_provenance.sigstore.json# SLSA Build Provenance'
